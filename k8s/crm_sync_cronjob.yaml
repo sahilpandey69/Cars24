@@ -1,0 +1,41 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: cars24-crm-sync-resync-cron
+  labels:
+    app: cars24-crm-sync-resync
+spec:
+  # Schedule: Every 5 minutes (runs from 2:00 AM to 2:00 PM IST, checked in script)
+  # Cron format: minute hour day month day-of-week
+  schedule: "*/5 * * * *"
+  timeZone: "Asia/Kolkata"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: cars24-crm-sync-resync-cron
+        spec:
+          containers:
+            - name: crm-sync-report
+              # Cars24 Docker image (same registry as vocalyst, different image)
+              image: asia-south1-docker.pkg.dev/avid-airway-434415-n6/weya-main/cars24-crm-sync:latest
+              imagePullPolicy: Always
+              command: ["python", "/app/crm_sync_report_cron.py"]
+              envFrom:
+                - secretRef:
+                    name: cars24-secrets
+              resources:
+                requests:
+                  cpu: "500m"
+                  memory: "1000Mi"
+                limits:
+                  cpu: "1000m"
+                  memory: "2000Mi"
+          restartPolicy: OnFailure
+          imagePullSecrets:
+            - name: gcr-json-key
+

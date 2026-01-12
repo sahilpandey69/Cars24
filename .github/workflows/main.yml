@@ -1,0 +1,169 @@
+name: Build and Deploy Cars24 CRM Sync Resync to GKE
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  GCP_PROJECT_ID: avid-airway-434415-n6
+  GAR_LOCATION: asia-south1
+  GAR_REPOSITORY: weya-main
+  GKE_CLUSTER: weya-main
+  GKE_LOCATION: asia-south1
+  CRONJOB_NAME: cars24-crm-sync-resync-cron
+  IMAGE: cars24-crm-sync
+
+jobs:
+  # Build Phase - Build and push container image to Google Artifact Registry
+  build:
+    name: Build and Push Container Image
+    runs-on: ubuntu-latest
+    environment: main
+    outputs:
+      image-name: ${{ steps.set-vars.outputs.image-name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set timezone
+        run: |
+          sudo ln -sf /usr/share/zoneinfo/Asia/Kolkata /etc/localtime
+          echo "Time zone set to Asia/Kolkata"
+
+      - name: Set environment variables
+        id: set-vars
+        run: |
+          BRANCH_NAME=${{ github.ref_name }}
+          SANITIZED_BRANCH_NAME=$(echo "$BRANCH_NAME" | sed 's|.*/||' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g' | sed 's/-*$//')
+          IMAGE_TAG="${{ github.sha }}-${{ github.run_number }}"
+          IMAGE_NAME="${{ env.GAR_LOCATION }}-docker.pkg.dev/${{ env.GCP_PROJECT_ID }}/${{ env.GAR_REPOSITORY }}/${{ env.IMAGE }}:${IMAGE_TAG}"
+
+          echo "IMAGE_NAME=$IMAGE_NAME" >> $GITHUB_ENV
+          echo "image-name=$IMAGE_NAME" >> $GITHUB_OUTPUT
+
+          echo "Using image: $IMAGE_NAME"
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: true
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Configure Docker to use GAR
+        run: |
+          gcloud auth configure-docker ${{ env.GAR_LOCATION }}-docker.pkg.dev --quiet
+
+      - name: Build and Push Docker Image to GAR
+        run: |
+          cd ${{ github.workspace }}
+          docker build -t ${{ env.IMAGE_NAME }} -f docker/Dockerfile .
+          docker push ${{ env.IMAGE_NAME }}
+
+  # Deploy Phase - Deploy CronJob to Google Kubernetes Engine
+  deploy:
+    name: Deploy CronJob to GKE
+    runs-on: ubuntu-latest
+    needs: build
+    environment: main
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set environment variables
+        id: set-vars
+        run: |
+          IMAGE_NAME="${{ needs.build.outputs.image-name }}"
+          echo "IMAGE_NAME=$IMAGE_NAME" >> $GITHUB_ENV
+          echo "Using image: $IMAGE_NAME"
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: true
+
+      - name: Setup gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Get GKE credentials
+        run: |
+          gcloud container clusters get-credentials ${{ env.GKE_CLUSTER }} --region ${{ env.GKE_LOCATION }}
+
+      - name: Install GKE auth plugin
+        run: |
+          gcloud components install gke-gcloud-auth-plugin --quiet || true
+
+      - name: Create Docker registry secret for GAR
+        run: |
+          kubectl delete secret gcr-json-key --ignore-not-found=true
+
+          access_token=$(gcloud auth print-access-token)
+          kubectl create secret docker-registry gcr-json-key \
+            --docker-server=${{ env.GAR_LOCATION }}-docker.pkg.dev \
+            --docker-username=oauth2accesstoken \
+            --docker-password="${access_token}" \
+            --docker-email=unused@${{ env.GCP_PROJECT_ID }}.iam.gserviceaccount.com
+
+      - name: Create application secrets
+        run: |
+          # Delete existing secret if it exists
+          kubectl delete secret cars24-secrets --ignore-not-found=true
+
+          # Filter out infrastructure secrets (GCP, ACR, AZURE_CREDENTIALS, etc.)
+          # Only include application environment variables
+          SECRET_ARGS=$(echo '${{ toJSON(secrets) }}' | jq -r 'to_entries | 
+            map(select(.key | test("^(GCP_|ACR_|AZURE_CREDENTIALS|GKE_)") | not)) | 
+            .[] | "--from-literal=" + .key + "=" + (.value | tostring)' | tr '\n' ' ')
+
+          # Create Kubernetes secret with all filtered environment variables
+          kubectl create secret generic cars24-secrets $SECRET_ARGS
+
+          echo "Kubernetes secret created with application environment variables"
+        shell: bash
+
+      - name: Deploy CronJob to GKE
+        run: |
+          # Apply CronJob manifest
+          kubectl apply -f k8s/crm_sync_cronjob.yaml
+          
+          # Update CronJob image to the freshly pushed SHA-tag
+          kubectl set image cronjob/${{ env.CRONJOB_NAME }} crm-sync-report="${{ env.IMAGE_NAME }}" --record
+          
+          # Verify the image was updated correctly
+          echo "Verifying CronJob image update..."
+          kubectl get cronjob/${{ env.CRONJOB_NAME }} -o jsonpath='{.spec.jobTemplate.spec.template.spec.containers[0].image}'
+          echo
+
+      - name: Verify CronJob deployment
+        run: |
+          echo "Verifying CronJob status..."
+          kubectl get cronjob ${{ env.CRONJOB_NAME }}
+          kubectl describe cronjob ${{ env.CRONJOB_NAME }}
+
+      - name: Post deployment summary
+        run: |
+          echo "## 🚀 GKE CronJob Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- **CronJob**: ${{ env.CRONJOB_NAME }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Image**: ${{ env.IMAGE_NAME }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Schedule**: Every 5 minutes (2:00 AM - 2:00 PM IST window)" >> $GITHUB_STEP_SUMMARY
+          echo "- **Branch**: ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **GKE Cluster**: ${{ env.GKE_CLUSTER }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **GKE Location**: ${{ env.GKE_LOCATION }}" >> $GITHUB_STEP_SUMMARY
+
